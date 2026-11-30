@@ -1,0 +1,6 @@
+/target/
+/*.exe
+/*.zip
+*.pdb
+__pycache__/
+*.bak
