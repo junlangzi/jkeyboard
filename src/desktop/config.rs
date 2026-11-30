@@ -302,6 +302,7 @@ impl Config {
             "vRunWithWindows",
             u32::from(self.flag("vRunWithWindows")),
         );
+        replacement.put_number(0, "vRunAsAdmin", u32::from(self.flag("vRunAsAdmin")));
         replacement.save()?;
         *self = replacement;
         Ok(())
@@ -396,13 +397,20 @@ pub fn parse_profiles(text: &str) -> Option<BTreeMap<String, Profile>> {
     Some(profiles)
 }
 
-pub fn startup(set: bool) -> io::Result<()> {
+pub fn startup(set: bool, admin: bool) -> io::Result<()> {
+    super::startup::configure(set, admin)
+}
+
+pub(super) fn startup_registry(set: bool) -> io::Result<()> {
     use windows_sys::Win32::System::Registry::*;
     let mut key = std::ptr::null_mut();
     let path = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
     let name = wide("Jkeyboard");
     let result =
         unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_SET_VALUE, &mut key) };
+    if !set && result == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
     if result != 0 {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
