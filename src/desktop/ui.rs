@@ -18,7 +18,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{DataExchange::*, Memory::*, Registry::*, Threading::*},
+    System::{DataExchange::*, Memory::*, Threading::*},
     UI::{
         Controls::{Dialogs::*, DRAWITEMSTRUCT, EM_SETLIMITTEXT, TBM_SETPOS, TBM_SETRANGE},
         Shell::*,
@@ -650,7 +650,7 @@ pub fn layout(state: &mut State) {
             button(state, "Nhập cấu hình…", 195, 268, 158, ID_IMPORT);
             button(state, "Nhập cài đặt bản trước", 368, 268, 177, ID_LEGACY);
             label(state, "THÔNG TIN CHẨN ĐOÁN", 24, 327, 610, 24, -1);
-            let startup = if startup_present() {
+            let startup = if startup_present(state.config.flag("vRunAsAdmin")) {
                 "Đã đăng ký"
             } else {
                 "Chưa đăng ký"
@@ -1055,8 +1055,8 @@ fn apply(state: &mut State) -> Result<(), String> {
     Ok(())
 }
 
-pub fn startup_present() -> bool {
-    matches!(startup_status(), StartupStatus::Registered)
+pub fn startup_present(admin: bool) -> bool {
+    matches!(startup_status(admin), StartupStatus::Registered)
 }
 
 pub(super) enum StartupStatus {
@@ -1065,40 +1065,11 @@ pub(super) enum StartupStatus {
     Unavailable,
 }
 
-pub(super) fn startup_status() -> StartupStatus {
-    let registry = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let mut key = null_mut();
-    unsafe {
-        let opened = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            registry.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        );
-        if opened != ERROR_SUCCESS {
-            return if opened == ERROR_FILE_NOT_FOUND {
-                StartupStatus::Missing
-            } else {
-                StartupStatus::Unavailable
-            };
-        }
-        let mut kind = 0;
-        let mut bytes = 0;
-        let result = RegQueryValueExW(
-            key,
-            wide("Jkeyboard").as_ptr(),
-            null_mut(),
-            &mut kind,
-            null_mut(),
-            &mut bytes,
-        );
-        RegCloseKey(key);
-        match result {
-            ERROR_FILE_NOT_FOUND => StartupStatus::Missing,
-            ERROR_SUCCESS if kind == REG_SZ && bytes > 2 => StartupStatus::Registered,
-            _ => StartupStatus::Unavailable,
-        }
+pub(super) fn startup_status(admin: bool) -> StartupStatus {
+    match super::startup::registered(admin) {
+        Ok(true) => StartupStatus::Registered,
+        Ok(false) => StartupStatus::Missing,
+        Err(_) => StartupStatus::Unavailable,
     }
 }
 
@@ -1123,37 +1094,101 @@ pub fn elevated() -> bool {
     }
 }
 
-pub fn elevate(state: &mut State) -> bool {
-    if elevated() {
-        return true;
-    }
+pub(super) fn launch_elevated(owner: HWND, tray: bool) -> bool {
     let Ok(path) = std::env::current_exe() else {
         return false;
     };
     let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    let verb = wide("runas");
-    let delayed = wide("--wait-for-previous");
+    let args = wide(if tray {
+        "--wait-for-previous --sync-startup --tray"
+    } else {
+        "--wait-for-previous --sync-startup"
+    });
     let result = unsafe {
         ShellExecuteW(
-            state.ui_window(),
-            verb.as_ptr(),
+            owner,
+            wide("runas").as_ptr(),
             path.as_ptr(),
-            delayed.as_ptr(),
+            args.as_ptr(),
             std::ptr::null(),
             SW_SHOWNORMAL,
         )
     };
-    if result as usize > 32 {
+    result as usize > 32
+}
+
+pub fn elevate(state: &mut State) -> bool {
+    if elevated() {
+        return true;
+    }
+    // Persist before launching: the elevated child reads these preferences on startup.
+    if let Err(problem) = state.config.save() {
+        error(state, &problem.to_string());
+        return false;
+    }
+    if launch_elevated(state.ui_window(), false) {
         unsafe {
             DestroyWindow(state.main);
         }
         true
     } else {
-        if result as usize != ERROR_CANCELLED as usize {
-            error(state, "Không thể khởi động với quyền quản trị.");
-        }
         false
     }
+}
+
+pub(super) fn change_startup_options(state: &mut State, enabled: bool, admin: bool) -> bool {
+    let old_enabled = state.config.flag("vRunWithWindows");
+    let old_admin = state.config.flag("vRunAsAdmin");
+    state
+        .config
+        .put_number(0, "vRunWithWindows", u32::from(enabled));
+    state.config.put_number(0, "vRunAsAdmin", u32::from(admin));
+    if state.smoke {
+        return true;
+    }
+    let saved = state.config.save();
+    if let Err(problem) = saved {
+        state
+            .config
+            .put_number(0, "vRunWithWindows", u32::from(old_enabled));
+        state
+            .config
+            .put_number(0, "vRunAsAdmin", u32::from(old_admin));
+        error(state, &problem.to_string());
+        return false;
+    }
+    if !state.smoke && (old_admin || admin) && !elevated() {
+        // One UAC request also permits removing a previous elevated task.
+        if elevate(state) {
+            return true;
+        }
+    } else {
+        let result = if state.smoke {
+            Ok(())
+        } else {
+            config::startup(enabled, admin)
+        };
+        match result {
+            Ok(()) => return true,
+            Err(problem) => {
+                let _ = config::startup(old_enabled, old_admin);
+                error(
+                    state,
+                    &format!("Không cập nhật được khởi động cùng Windows: {problem}"),
+                );
+            }
+        }
+    }
+    state
+        .config
+        .put_number(0, "vRunWithWindows", u32::from(old_enabled));
+    state
+        .config
+        .put_number(0, "vRunAsAdmin", u32::from(old_admin));
+    if let Err(problem) = state.config.save() {
+        error(state, &problem.to_string());
+    }
+    false
 }
 
 pub fn show_tools(state: &mut State, page: Page) {
@@ -1417,19 +1452,11 @@ pub fn command(state: &mut State, w: WPARAM, _: LPARAM) {
         if let Some(&(_, key, _, _)) = FLAGS.iter().find(|item| i32::from(item.0) == id) {
             let set = checked(state, id);
             if id == 43 {
-                if let Err(problem) = config::startup(set) {
-                    unsafe {
-                        SendDlgItemMessageW(
-                            state.ui_window(),
-                            id,
-                            BM_SETCHECK,
-                            usize::from(!set),
-                            0,
-                        );
-                    }
-                    error(state, &problem.to_string());
-                    return;
+                change_startup_options(state, set, state.config.flag("vRunAsAdmin"));
+                if unsafe { IsWindow(state.ui_window()) } != 0 {
+                    layout(state);
                 }
+                return;
             }
             if id == 45 {
                 state.config.put_number(2, "UISoundEnabled", u32::from(set));
