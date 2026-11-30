@@ -10,6 +10,7 @@ mod picker;
 mod reference;
 mod remap_hook;
 mod shadow;
+mod startup;
 mod tray;
 mod ui;
 mod utility;
@@ -512,6 +513,27 @@ pub fn run() {
             wide("Jkeyboard - Môi trường chạy bị giới hạn").as_ptr(), MB_OK | MB_ICONWARNING);
         }
         return;
+    }
+    if !smoke {
+        let preferences = Config::load();
+        if preferences.flag("vRunAsAdmin") && !ui::elevated() {
+            // Honor the saved mode before creating the singleton or installing hooks.
+            // A cancelled UAC request must not silently leave a user-level session.
+            ui::launch_elevated(null_mut(), tray);
+            return;
+        }
+        if preferences.flag("vRunWithWindows") || args.iter().any(|arg| arg == "--sync-startup") {
+            if let Err(problem) = config::startup(
+                preferences.flag("vRunWithWindows"),
+                preferences.flag("vRunAsAdmin"),
+            ) {
+                unsafe {
+                    MessageBoxW(null_mut(),
+                        wide(&format!("Không cập nhật được khởi động cùng Windows:\n{problem}\n\nKiểm tra lại tùy chọn trong phần Hệ thống.")).as_ptr(),
+                        wide("Jkeyboard - Khởi động cùng Windows").as_ptr(), MB_OK | MB_ICONWARNING);
+                }
+            }
+        }
     }
     let class = wide(if smoke {
         "Jkeyboard.Smoke"
