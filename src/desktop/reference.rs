@@ -645,8 +645,24 @@ fn command(state: &mut State, window: HWND, w: WPARAM) {
         return;
     };
     let checked = unsafe { SendDlgItemMessageW(window, id, BM_GETCHECK, 0, 0) } == 1;
+    if matches!(name, "vRunWithWindows" | "vRunAsAdmin") {
+        let enabled = if name == "vRunWithWindows" {
+            checked
+        } else {
+            state.config.flag("vRunWithWindows")
+        };
+        let admin = if name == "vRunAsAdmin" {
+            checked
+        } else {
+            state.config.flag("vRunAsAdmin")
+        };
+        ui::change_startup_options(state, enabled, admin);
+        if unsafe { IsWindow(window) } != 0 {
+            sync(state);
+        }
+        return;
+    }
     let result = match name {
-        "vRunWithWindows" => config::startup(checked),
         "vCreateDesktopShortcut" => config::desktop_shortcut(checked),
         _ => Ok(()),
     };
@@ -668,12 +684,6 @@ fn command(state: &mut State, window: HWND, w: WPARAM) {
             checked
         }),
     );
-    if name == "vRunAsAdmin" && checked && !ui::elevated() {
-        if !ui::elevate(state) {
-            state.config.put_number(0, name, 0);
-            set_checked(window, id, false);
-        }
-    }
     if name == "vPasswordCompatibility" && !state.smoke {
         super::context::set_enabled(checked);
     }
