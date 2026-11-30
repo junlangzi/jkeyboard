@@ -312,7 +312,7 @@ const DIAGNOSTIC_NOTE: &str = "Lưu ý: Windows có thể âm thầm gỡ hook d
 
 fn diagnostic_rows(state: &State) -> [(&'static str, String, bool); 6] {
     let installed = !state.keyboard.is_null();
-    let (startup_label, startup_ok) = match ui::startup_status() {
+    let (startup_label, startup_ok) = match ui::startup_status(state.config.flag("vRunAsAdmin")) {
         ui::StartupStatus::Registered => ("Đã đăng ký", true),
         ui::StartupStatus::Missing => ("Chưa đăng ký", !state.config.flag("vRunWithWindows")),
         ui::StartupStatus::Unavailable => ("Không đọc được cấu hình", false),
