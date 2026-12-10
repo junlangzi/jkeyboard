@@ -399,6 +399,9 @@ pub fn convert_clipboard(state: &State) {
 }
 
 unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
+    if ui::route_minimize_to_tray(window, msg, w) {
+        return 1;
+    }
     if msg == WM_MEASUREITEM && l != 0 {
         return unsafe { super::tray::measure(&mut *(l as *mut _)) } as isize;
     }
