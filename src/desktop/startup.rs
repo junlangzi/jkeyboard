@@ -23,6 +23,41 @@ use windows_sys::Win32::{
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
 };
+pub const STARTUP_DELAY_SECONDS: u64 = 30;
+pub const USER_STARTUP_ARGUMENTS: &str = "--tray --startup-delay";
+
+// Only the HKCU Run command passes --startup-delay. Scheduled administrator
+// starts are delayed by the logon trigger, so neither path waits twice.
+fn wait_for_start(
+    mut already_running: impl FnMut() -> bool,
+    mut pause: impl FnMut(std::time::Duration),
+) -> bool {
+    for _ in 0..STARTUP_DELAY_SECONDS {
+        if already_running() {
+            return false;
+        }
+        pause(std::time::Duration::from_secs(1));
+    }
+    !already_running()
+}
+pub fn delay_autostart() -> bool {
+    wait_for_start(
+        || unsafe {
+            !windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(
+                wide(if super::STORE_BUILD {
+                    "Jkeyboard.Store.Main"
+                } else {
+                    "Jkeyboard.Main"
+                })
+                .as_ptr(),
+                std::ptr::null(),
+            )
+            .is_null()
+        },
+        std::thread::sleep,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Disabled,
@@ -226,16 +261,24 @@ fn build_definition(task: &ITaskDefinition, sid: &str, exe: &Path) -> windows::c
         let trigger: ILogonTrigger = task.Triggers()?.Create(TASK_TRIGGER_LOGON)?.cast()?;
         trigger.SetUserId(&BSTR::from(sid))?;
         trigger.SetEnabled(VARIANT_TRUE)?;
+        trigger.SetDelay(&BSTR::from(format!("PT{STARTUP_DELAY_SECONDS}S")))?;
         let action: IExecAction = task.Actions()?.Create(TASK_ACTION_EXEC)?.cast()?;
+        let launch = super::msix::startup_command(exe, "--tray");
         action.SetPath(&BSTR::from_wide(
-            &exe.as_os_str().encode_wide().collect::<Vec<_>>(),
+            &launch
+                .executable
+                .as_os_str()
+                .encode_wide()
+                .collect::<Vec<_>>(),
         ))?;
-        action.SetArguments(&BSTR::from("--tray"))?;
-        if let Some(parent) = exe.parent() {
-            action.SetWorkingDirectory(&BSTR::from_wide(
-                &parent.as_os_str().encode_wide().collect::<Vec<_>>(),
-            ))?;
-        }
+        action.SetArguments(&BSTR::from(launch.arguments.as_str()))?;
+        action.SetWorkingDirectory(&BSTR::from_wide(
+            &launch
+                .working_directory
+                .as_os_str()
+                .encode_wide()
+                .collect::<Vec<_>>(),
+        ))?;
         let settings = task.Settings()?;
         settings.SetEnabled(VARIANT_TRUE)?;
         settings.SetStartWhenAvailable(VARIANT_TRUE)?;
@@ -283,12 +326,18 @@ fn matches_definition(
         let trigger: ILogonTrigger = triggers.get_Item(1)?.cast()?;
         let mut trigger_enabled = VARIANT_FALSE;
         trigger.Enabled(&mut trigger_enabled)?;
+        let mut delay = BSTR::new();
+        trigger.Delay(&mut delay)?;
         let mut trigger_user = BSTR::new();
         trigger.UserId(&mut trigger_user)?;
-        Ok(Path::new(&std::ffi::OsString::from_wide(&path)) == exe
-            && args.to_string() == "--tray"
-            && trigger_enabled.0 != 0
-            && identity_matches(&trigger_user.to_string(), sid))
+        let launch = super::msix::startup_command(exe, "--tray");
+        Ok(
+            Path::new(&std::ffi::OsString::from_wide(&path)) == launch.executable
+                && args.to_string() == launch.arguments
+                && trigger_enabled.0 != 0
+                && delay.to_string() == format!("PT{STARTUP_DELAY_SECONDS}S")
+                && identity_matches(&trigger_user.to_string(), sid),
+        )
     }
 }
 fn matches(task: &IRegisteredTask, sid: &str, exe: &Path) -> windows::core::Result<bool> {
@@ -381,7 +430,9 @@ pub fn registered(admin: bool) -> io::Result<bool> {
             return Err(io::Error::from_raw_os_error(result as i32));
         }
         let len = data.iter().position(|&c| c == 0).unwrap_or(data.len());
-        let expected = format!("\"{}\" --tray", std::env::current_exe()?.display());
+        let launch =
+            super::msix::startup_command(&std::env::current_exe()?, USER_STARTUP_ARGUMENTS);
+        let expected = format!("\"{}\" {}", launch.executable.display(), launch.arguments);
         Ok(
             kind == REG_SZ
                 && String::from_utf16_lossy(&data[..len]).eq_ignore_ascii_case(&expected),
@@ -391,6 +442,21 @@ pub fn registered(admin: bool) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_user_start_waits_without_initializing_and_cancels_for_manual_launch() {
+        let elapsed = std::cell::Cell::new(0u64);
+        assert!(wait_for_start(
+            || false,
+            |duration| elapsed.set(elapsed.get() + duration.as_secs())
+        ));
+        assert_eq!(elapsed.get(), 30);
+        elapsed.set(0);
+        assert!(!wait_for_start(
+            || elapsed.get() >= 3,
+            |duration| elapsed.set(elapsed.get() + duration.as_secs())
+        ));
+        assert_eq!(elapsed.get(), 3);
+    }
     #[test]
     fn startup_options_select_exactly_one_registration_mode() {
         assert_eq!(Mode::from_options(false, false), Mode::Disabled);
@@ -407,6 +473,19 @@ mod tests {
         build_definition(&task, &sid, exe).unwrap();
         assert!(matches_definition(&task, &sid, exe).unwrap());
         unsafe {
+            let trigger: ILogonTrigger = task
+                .Triggers()
+                .unwrap()
+                .get_Item(1)
+                .unwrap()
+                .cast()
+                .unwrap();
+            let mut delay = BSTR::new();
+            trigger.Delay(&mut delay).unwrap();
+            assert_eq!(delay.to_string(), "PT30S");
+            trigger.SetDelay(&BSTR::from("PT0S")).unwrap();
+            assert!(!matches_definition(&task, &sid, exe).unwrap());
+            trigger.SetDelay(&BSTR::from("PT30S")).unwrap();
             let settings = task.Settings().unwrap();
             let mut battery = VARIANT_TRUE;
             settings.DisallowStartIfOnBatteries(&mut battery).unwrap();
