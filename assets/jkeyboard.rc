@@ -5,8 +5,8 @@
 #include "reference_main.rc"
 
 1 VERSIONINFO
-FILEVERSION 0,3,4,0
-PRODUCTVERSION 0,3,4,0
+FILEVERSION 0,3,5,0
+PRODUCTVERSION 0,3,5,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -14,13 +14,13 @@ BEGIN
  BEGIN
   BLOCK "040904b0"
   BEGIN
-   VALUE "CompanyName", "Jkeyboard contributors\0"
+   VALUE "CompanyName", "Junlangzi; Jkeyboard contributors\0"
    VALUE "FileDescription", "Jkeyboard - Vietnamese keyboard\0"
-   VALUE "FileVersion", "0.3.4\0"
+   VALUE "FileVersion", "0.3.5\0"
    VALUE "InternalName", "Jkeyboard\0"
    VALUE "OriginalFilename", "Jkeyboard.exe\0"
    VALUE "ProductName", "Jkeyboard\0"
-   VALUE "ProductVersion", "0.3.4\0"
+   VALUE "ProductVersion", "0.3.5\0"
    VALUE "LegalCopyright", "GPL-3.0-or-later; OpenKey and Jkeyboard contributors\0"
   END
  END
