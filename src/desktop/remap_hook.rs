@@ -26,6 +26,7 @@ static CONTROL: OnceLock<Mutex<Option<Controller>>> = OnceLock::new();
 #[derive(Clone)]
 struct Settings {
     rules: Vec<Rule>,
+    own_rules: Vec<Rule>,
     profiles: BTreeMap<String, Profile>,
     enabled: bool,
     pause: u8,
@@ -36,6 +37,18 @@ impl Settings {
     fn from_state(state: &State) -> Self {
         Self {
             rules: state.config.rules.clone(),
+            own_rules: state
+                .config
+                .rules
+                .iter()
+                .filter(|rule| {
+                    matches!(
+                        rule.target.action(),
+                        Some(jkeyboard::shortcuts::Action::ToggleSetting(_))
+                    )
+                })
+                .cloned()
+                .collect(),
             profiles: state.config.profiles.clone(),
             enabled: state.config.key_rules_on,
             pause: state.pause_mode,
@@ -61,6 +74,15 @@ struct HookState {
     thread: u32,
 }
 impl HookState {
+    fn update_settings(&mut self, settings: Settings) {
+        let rules_changed =
+            self.settings.rules != settings.rules || self.settings.enabled != settings.enabled;
+        self.settings = settings;
+        // Keep consumed keys held across a setting change, including autorepeat.
+        if rules_changed {
+            self.mapper.reset();
+        }
+    }
     fn handle(
         &mut self,
         info: &KBDLLHOOKSTRUCT,
@@ -77,8 +99,7 @@ impl HookState {
             (self.app, self.pid, self.thread) = input::foreground_name(foreground);
             self.mapper.reset();
         }
-        if self.pid == std::process::id()
-            || self.settings.paused()
+        if self.settings.paused()
             || super::context::password_state(foreground, self.thread, self.settings.password)
                 == Some(true)
         {
@@ -107,7 +128,11 @@ impl HookState {
                 extra_info: 0,
             },
             context,
-            &self.settings.rules,
+            if self.pid == std::process::id() {
+                &self.settings.own_rules
+            } else {
+                &self.settings.rules
+            },
             output,
         )
     }
@@ -196,8 +221,7 @@ pub fn start(state: &State) {
                         if let Ok(settings) = worker_settings.lock() {
                             HOOK.with(|slot| {
                                 if let Some(state) = slot.borrow_mut().as_mut() {
-                                    state.settings = settings.clone();
-                                    state.mapper.reset();
+                                    state.update_settings(settings.clone());
                                 }
                             });
                         }
@@ -298,6 +322,83 @@ mod tests {
             events.len()
         }
     }
+    #[test]
+    fn own_settings_window_accepts_toggles_but_not_keyboard_replacements() {
+        let mut state = State::new(null_mut(), true);
+        state.config.rules = jkeyboard::shortcuts::parse_rules(
+            "Ctrl+Alt+V=ToggleClipboard\tall\nCtrl+Alt+F=F5\tall",
+        );
+        state.config.key_rules_on = true;
+        state.config.profiles.clear();
+        state.config.put_number(0, "vPasswordCompatibility", 0);
+        let mut hook = HookState {
+            settings: Settings::from_state(&state),
+            mapper: Remapper::default(),
+            window: 1usize as HWND,
+            app: "jkeyboard.exe".into(),
+            pid: std::process::id(),
+            thread: u32::MAX,
+        };
+        let mut output = Capture::default();
+        let key = KBDLLHOOKSTRUCT {
+            vkCode: 0x56,
+            ..unsafe { std::mem::zeroed() }
+        };
+        assert!(hook.handle(&key, 1usize as HWND, 3, &mut output));
+        assert!(hook.handle(
+            &KBDLLHOOKSTRUCT {
+                flags: LLKHF_UP,
+                ..key
+            },
+            1usize as HWND,
+            3,
+            &mut output
+        ));
+        assert!(!hook.handle(
+            &KBDLLHOOKSTRUCT {
+                vkCode: 0x46,
+                ..key
+            },
+            1usize as HWND,
+            3,
+            &mut output
+        ));
+        assert_eq!(output.0, ["ToggleClipboard"]);
+    }
+
+    #[test]
+    fn settings_update_preserves_consumed_key_until_release() {
+        let mut state = State::new(null_mut(), true);
+        state.config.rules = jkeyboard::shortcuts::parse_rules("F8=ToggleSpelling\tall");
+        state.config.key_rules_on = true;
+        state.config.profiles.clear();
+        state.config.put_number(0, "vPasswordCompatibility", 0);
+        let mut hook = HookState {
+            settings: Settings::from_state(&state),
+            mapper: Remapper::default(),
+            window: 1usize as HWND,
+            app: "editor.exe".into(),
+            pid: 0,
+            thread: u32::MAX,
+        };
+        let mut output = Capture::default();
+        let key = KBDLLHOOKSTRUCT {
+            vkCode: 0x77,
+            ..unsafe { std::mem::zeroed() }
+        };
+        assert!(hook.handle(&key, 1usize as HWND, 0, &mut output));
+        hook.update_settings(Settings::from_state(&state));
+        assert!(hook.handle(&key, 1usize as HWND, 0, &mut output));
+        assert_eq!(output.0, ["ToggleSpelling"]);
+        let up = KBDLLHOOKSTRUCT {
+            flags: LLKHF_UP,
+            ..key
+        };
+        assert!(hook.handle(&up, 1usize as HWND, 0, &mut output));
+        assert!(hook.handle(&key, 1usize as HWND, 0, &mut output));
+        assert_eq!(output.0, ["ToggleSpelling", "ToggleSpelling"]);
+    }
+
     #[test]
     fn remapping_is_independent_of_a_settings_state_borrow() {
         let mut state = State::new(null_mut(), true);
