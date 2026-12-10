@@ -33,6 +33,7 @@ const CLASS_COMBO: usize = 6;
 const CLASS_HEADER: usize = 7;
 const CLASS_TRACK: usize = 8;
 const CLASS_EDIT: usize = 9;
+const CLASS_KEYFIELD: usize = 10;
 
 #[derive(Clone, Copy)]
 pub(super) struct Theme {
@@ -88,6 +89,11 @@ pub(super) fn install(
         )
     {
         CLASS_STATIC
+    } else if is_class("button")
+        && style & BS_TYPEMASK == BS_OWNERDRAW
+        && matches!(unsafe { GetDlgCtrlID(window) }, 5003 | 5004)
+    {
+        CLASS_KEYFIELD
     } else if is_class("button") && style & BS_TYPEMASK != BS_OWNERDRAW {
         CLASS_BUTTON
     } else if is_class("combobox") && style & 3 == CBS_DROPDOWNLIST {
@@ -736,25 +742,37 @@ unsafe fn dialog_caption(window: HWND, theme: Theme, target: HDC) {
         &mut label,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
-    for (i, color) in [rgb(255, 95, 87), rgb(255, 189, 46), rgb(40, 200, 64)]
-        .into_iter()
-        .enumerate()
-    {
-        let size = scale(window, 9);
-        let x = width - scale(window, 47 - i as i32 * 15);
-        let y = (height - size) / 2;
-        shape(
-            dc,
-            RECT {
-                left: x,
-                top: y,
-                right: x + size,
-                bottom: y + size,
-            },
-            color,
-            color,
-            0,
-        );
+    if super::STORE_BUILD {
+        windows_caption(dc, width, height, theme, true);
+    } else {
+        for (i, color) in [rgb(255, 95, 87), rgb(255, 189, 46), rgb(40, 200, 64)]
+            .into_iter()
+            .enumerate()
+        {
+            let size = scale(window, 9);
+            let x = width - scale(window, 47 - i as i32 * 15);
+            let y = (height - size) / 2;
+            shape(
+                dc,
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + size,
+                    bottom: y + size,
+                },
+                if i == 0 {
+                    color
+                } else {
+                    mix(color, theme.card, 150)
+                },
+                if i == 0 {
+                    color
+                } else {
+                    mix(color, theme.card, 150)
+                },
+                0,
+            );
+        }
     }
     RestoreDC(dc, saved);
     DeleteObject(font);
@@ -772,6 +790,14 @@ unsafe fn caption_hit(window: HWND, l: LPARAM) -> Option<i32> {
     if y < r.top || y >= r.top + caption_height(window) {
         return None;
     }
+    if super::STORE_BUILD {
+        return windows_caption_hit(
+            r.right - r.left,
+            y - r.top,
+            x - r.left,
+            caption_height(window),
+        );
+    }
     for i in 0..3 {
         let left = r.right - scale(window, 47 - i * 15);
         if x >= left && x < left + scale(window, 12) {
@@ -779,6 +805,53 @@ unsafe fn caption_hit(window: HWND, l: LPARAM) -> Option<i32> {
         }
     }
     None
+}
+
+// These picker fields must paint even when a modal settings callback borrows APP_STATE.
+pub(super) unsafe fn key_field(window: HWND, dc: HDC, mut r: RECT, theme: Theme) {
+    let saved = SaveDC(dc);
+    canvas::paint_mode(theme.mode, window, dc);
+    InflateRect(&mut r, -1, -1);
+    let focused = GetFocus() == window;
+    let pressed = SendMessageW(window, BM_GETSTATE, 0, 0) & BST_PUSHED as isize != 0;
+    shape(
+        dc,
+        r,
+        theme.card,
+        if focused || pressed {
+            theme.accent
+        } else {
+            theme.edge
+        },
+        scale(window, 5),
+    );
+    let mut value = vec![0u16; GetWindowTextLengthW(window).max(0) as usize + 1];
+    let count = GetWindowTextW(window, value.as_mut_ptr(), value.len() as i32).max(0) as usize;
+    let raw = String::from_utf16_lossy(&value[..count]);
+    let label = if raw.is_empty() {
+        "Chọn phím…".into()
+    } else {
+        jkeyboard::shortcuts::Chord::parse(&raw).map_or(raw.clone(), |chord| chord.display_label())
+    };
+    font_and_color(
+        window,
+        dc,
+        if raw.is_empty() {
+            mix(theme.text, theme.card, 85)
+        } else {
+            theme.text
+        },
+    );
+    r.left += scale(window, 8);
+    r.right -= scale(window, 8);
+    DrawTextW(
+        dc,
+        super::wide(&label).as_ptr(),
+        -1,
+        &mut r,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    RestoreDC(dc, saved);
 }
 
 unsafe fn render(window: HWND, dc: HDC, mut r: RECT, kind: usize, theme: Theme) {
@@ -790,6 +863,7 @@ unsafe fn render(window: HWND, dc: HDC, mut r: RECT, kind: usize, theme: Theme) 
         CLASS_MAIN | CLASS_ADVANCED => {
             reference::paint_chrome(window, dc, kind == CLASS_ADVANCED, theme)
         }
+        CLASS_KEYFIELD => key_field(window, dc, r, theme),
         CLASS_STATIC | CLASS_BUTTON => {
             let mut text = vec![0u16; GetWindowTextLengthW(window).max(0) as usize + 1];
             GetWindowTextW(window, text.as_mut_ptr(), text.len() as i32);
@@ -933,6 +1007,18 @@ unsafe extern "system" fn widget(
         return edit_message(window, msg, w, l, id, theme);
     }
     if kind == CLASS_DIALOG && caption_height(window) > 0 {
+        // A modal tool has a disabled owner and no taskbar entry to restore it.
+        // Never let native caption commands turn it into a tiny desktop icon.
+        if msg == WM_SYSCOMMAND && matches!((w & 0xfff0) as u32, SC_MINIMIZE | SC_MAXIMIZE) {
+            return 0;
+        }
+        if msg == WM_NCLBUTTONDBLCLK && w == HTCAPTION as usize {
+            return 0;
+        }
+        if msg == WM_SIZE && w == SIZE_MINIMIZED as usize {
+            ShowWindow(window, SW_RESTORE);
+            return 0;
+        }
         if msg == WM_NCHITTEST {
             if caption_hit(window, l).is_some() {
                 return HTCLIENT as isize;
@@ -957,7 +1043,8 @@ unsafe extern "system" fn widget(
                         PostMessageW(window, WM_CLOSE, 0, 0);
                     }
                     1 => {
-                        ShowWindow(window, SW_MINIMIZE);
+                        // Auxiliary dialogs stay open at their normal size.
+                        // Only the main window owns the minimize-to-tray action.
                     }
                     _ => {
                         ShowWindow(window, SW_RESTORE);
@@ -1075,4 +1162,84 @@ unsafe extern "system" fn widget(
         InvalidateRect(window, std::ptr::null(), 0);
     }
     result
+}
+
+// Runs against the real subclass in UI smoke mode, including while APP_STATE is borrowed.
+pub(super) fn validate_auxiliary_chrome(window: HWND) -> bool {
+    unsafe {
+        let mut before = RECT::default();
+        GetWindowRect(window, &mut before);
+        for _ in 0..8 {
+            SendMessageW(window, WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
+            SendMessageW(window, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+            SendMessageW(window, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
+            let x = before.right - before.left - scale(window, 29);
+            let y = caption_height(window) / 2;
+            SendMessageW(
+                window,
+                WM_LBUTTONDOWN,
+                0,
+                (u32::from(x as u16) | (u32::from(y as u16) << 16)) as isize,
+            );
+        }
+        let mut after = RECT::default();
+        GetWindowRect(window, &mut after);
+        IsIconic(window) == 0
+            && IsZoomed(window) == 0
+            && before.left == after.left
+            && before.top == after.top
+            && before.right == after.right
+            && before.bottom == after.bottom
+    }
+}
+
+pub(super) fn windows_caption_hit(width: i32, y: i32, x: i32, height: i32) -> Option<i32> {
+    if y < 0 || y >= height || x < width - 3 * height || x >= width {
+        return None;
+    }
+    Some(match (width - 1 - x) / height {
+        0 => 0,
+        1 => 2,
+        _ => 1,
+    })
+}
+pub(super) fn windows_caption(dc: HDC, width: i32, height: i32, theme: Theme, auxiliary: bool) {
+    unsafe {
+        let edge = (height / 4).max(4);
+        for i in 0..3 {
+            let center = width - height * (3 - i) + height / 2;
+            let ink = if i == 1 || (auxiliary && i == 0) {
+                mix(theme.text, theme.card, 150)
+            } else {
+                theme.text
+            };
+            let pen = CreatePen(PS_SOLID, (height / 22).max(1), ink);
+            let old = SelectObject(dc, pen);
+            let brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            match i {
+                0 => {
+                    MoveToEx(dc, center - edge / 2, height / 2 + edge / 3, null_mut());
+                    LineTo(dc, center + edge / 2, height / 2 + edge / 3);
+                }
+                1 => {
+                    Rectangle(
+                        dc,
+                        center - edge / 2,
+                        height / 2 - edge / 2,
+                        center + edge / 2,
+                        height / 2 + edge / 2,
+                    );
+                }
+                _ => {
+                    MoveToEx(dc, center - edge / 2, height / 2 - edge / 2, null_mut());
+                    LineTo(dc, center + edge / 2, height / 2 + edge / 2);
+                    MoveToEx(dc, center + edge / 2, height / 2 - edge / 2, null_mut());
+                    LineTo(dc, center - edge / 2, height / 2 + edge / 2);
+                }
+            }
+            SelectObject(dc, brush);
+            SelectObject(dc, old);
+            DeleteObject(pen);
+        }
+    }
 }
