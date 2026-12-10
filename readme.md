@@ -4,7 +4,9 @@
 
 Jkeyboard kết hợp gõ tiếng Việt, gõ tắt và ánh xạ phím trong một ứng dụng chạy ở khay hệ thống. Chương trình hỗ trợ cấu hình chung và cấu hình riêng cho từng ứng dụng.
 
-**Windows 10/11 x64 · Phiên bản 0.3.4 · GPL-3.0-or-later**
+Tác giả: **Junlangzi** · [Mã nguồn gốc trên GitHub](https://github.com/junlangzi/jkeyboard)
+
+**Windows 10/11 x64 · Phiên bản 0.3.5 · GPL-3.0-or-later**
 
 ![Giao diện bộ gõ Jkeyboard](https://github.com/junlangzi/jkeyboard/blob/HEAD/demo/bo-go.png?raw=true)
 
@@ -34,6 +36,8 @@ Tạo các mục thay thế cho những từ và đoạn văn thường dùng. D
 ## Tùy chỉnh bàn phím
 
 Đổi một phím hoặc tổ hợp phím thành tổ hợp khác. Ngoài phím thông thường, chương trình hỗ trợ phím media, âm lượng và điều chỉnh độ sáng trên thiết bị tương thích.
+
+Có thể gán phím bật/tắt các tùy chọn bộ gõ và chế độ gửi bằng clipboard; mỗi lần chuyển sẽ có thông báo nhỏ không lấy mất con trỏ gõ.
 
 Quy tắc có thể áp dụng cho toàn bộ ứng dụng, chỉ các ứng dụng được chọn hoặc bỏ qua một danh sách ứng dụng. Có thể đặt riêng ngôn ngữ, kiểu gõ và trạng thái tùy chỉnh phím cho từng ứng dụng.
 
