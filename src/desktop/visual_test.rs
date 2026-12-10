@@ -86,7 +86,7 @@ fn capture(window: HWND, name: &str) -> std::io::Result<()> {
     Ok(())
 }
 pub(super) fn step(stage: usize) {
-    if stage > 14 {
+    if stage > 16 {
         APP_STATE.with(|slot| {
             if let Some(state) = slot.borrow_mut().as_mut() {
                 ui::close_tools(state);
@@ -103,6 +103,13 @@ pub(super) fn step(stage: usize) {
         let mut slot = slot.borrow_mut();
         let state = slot.as_mut()?;
         let name = match stage {
+            16 => {
+                ui::close_tools(state);
+                state.config.put_number(0, "vTheme", 1);
+                super::reference::capture_tab(state, 2);
+                appearance::refresh(state);
+                "main-system"
+            }
             0..=8 => {
                 state.config.put_number(0, "vTheme", stage as u32);
                 appearance::theme_accent(state, stage as u32);
@@ -136,6 +143,7 @@ pub(super) fn step(stage: usize) {
                     5 => (ui::Page::Appearance, "advanced-appearance"),
                     6 => (ui::Page::System, "advanced-backup"),
                     7 => (ui::Page::Macros, "macros"),
+                    9 => (ui::Page::About, "advanced-about"),
                     _ => (ui::Page::Convert, "converter"),
                 };
                 ui::show_tools(state, page);
@@ -144,7 +152,7 @@ pub(super) fn step(stage: usize) {
         };
         Some((
             state.main,
-            if stage < 9 {
+            if stage < 9 || stage == 16 {
                 state.main
             } else {
                 state.tool_window
@@ -160,4 +168,19 @@ pub(super) fn step(stage: usize) {
             PostMessageW(main, MESSAGE, stage + 1, 0);
         }
     }
+}
+
+// Preserve per-pixel alpha for inspecting layered notifications; PrintWindow cannot.
+pub(super) fn layered(pixels: &[u32], width: i32, height: i32, name: &str) {
+    let Some(directory) = directory() else {
+        return;
+    };
+    let _ = fs::create_dir_all(&directory);
+    let mut bytes = Vec::with_capacity(8 + pixels.len() * 4);
+    bytes.extend_from_slice(&width.to_le_bytes());
+    bytes.extend_from_slice(&height.to_le_bytes());
+    for pixel in pixels {
+        bytes.extend_from_slice(&pixel.to_le_bytes());
+    }
+    let _ = fs::write(directory.join(format!("{name}.bgra")), bytes);
 }
