@@ -17,7 +17,7 @@ use windows_sys::Win32::{
 };
 
 const ROOT: u16 = 8020;
-const PAGES: [u16; 4] = [8021, 8022, 8023, 8024];
+const PAGES: [u16; 5] = [8021, 8022, 8023, 8024, 8025];
 const NAV: i32 = 8200;
 const SOURCE: i32 = 5003;
 const TARGET: i32 = 5004;
@@ -36,7 +36,7 @@ const EFFECTS: [&str; 4] = [
 
 #[derive(Default)]
 pub struct Advanced {
-    pages: [HWND; 4],
+    pages: [HWND; 5],
     rule_edit: Option<usize>,
     scope: String,
 }
@@ -47,6 +47,7 @@ pub fn page_index(page: Page) -> Option<usize> {
         Page::Applications => Some(1),
         Page::Appearance => Some(2),
         Page::System => Some(3),
+        Page::About => Some(4),
         _ => None,
     }
 }
@@ -167,7 +168,7 @@ fn rules(state: &State) {
     let mut index = 0;
     for (key, rule) in state.config.rules.iter().enumerate() {
         let source = rule.source.label();
-        let target = rule.target.label();
+        let target = rule.target.display_label();
         let scope = scope_label(&rule.scope);
         if query.is_empty()
             || [&source, &target, &rule.scope]
@@ -238,7 +239,7 @@ fn init(state: &mut State) {
         reference::apply_template_geometry(child, state.font, state.reference_heading);
         reference::move_to(child, reference::rect(window, 80, 24, 212, 202));
     }
-    let [keys, app, theme, _backup] = state.advanced.pages;
+    let [keys, app, theme, _backup, about] = state.advanced.pages;
     grid(
         control(keys, LIST),
         &["Tổ hợp gốc", "Tổ hợp thay thế", "Ứng dụng áp dụng"],
@@ -279,6 +280,12 @@ fn init(state: &mut State) {
     profiles(state);
     sync_theme(state);
     sync_diagnostics(state);
+    if !super::STORE_BUILD {
+        set(about, 8703, "Phiên bản desktop 0.3.5");
+    }
+    unsafe {
+        SendDlgItemMessageW(about, 8700, WM_SETFONT, state.reference_heading as usize, 1);
+    }
 }
 
 fn sync_theme(state: &State) {
@@ -393,7 +400,7 @@ pub fn open(state: &mut State, page: Page) -> bool {
         state.tool_font = null_mut();
         state.advanced = Advanced::default();
         unsafe {
-            SetWindowTextW(window, wide("Jkeyboard v0.3.4 - Cài đặt nâng cao").as_ptr());
+            SetWindowTextW(window, wide("Jkeyboard v0.3.5 - Cài đặt nâng cao").as_ptr());
         }
         reference::apply_template_geometry(window, state.font, state.reference_heading);
         unsafe {
@@ -475,6 +482,7 @@ fn select(state: &mut State, index: usize) {
         Page::Applications,
         Page::Appearance,
         Page::System,
+        Page::About,
     ][index];
     for (i, window) in state.advanced.pages.into_iter().enumerate() {
         unsafe {
@@ -842,53 +850,13 @@ fn backup_command(state: &mut State, id: i32) {
 fn draw(state: &State, window: HWND, item: &DRAWITEMSTRUCT) -> bool {
     let id = item.CtlID as i32;
     if window == state.advanced.pages[0] && matches!(id, SOURCE | TARGET) {
-        let theme = widgets::Theme::from_state(state);
-        let dc = item.hDC;
         unsafe {
-            let saved = SaveDC(dc);
-            // Owner-drawn button: no native Edit client/non-client paint passes.
-            appearance::paint_surface(state, item.hwndItem, dc);
-            let mut bounds = item.rcItem;
-            InflateRect(&mut bounds, -1, -1);
-            let focused = item.itemState & ODS_FOCUS != 0;
-            let pressed = item.itemState & ODS_SELECTED != 0;
-            widgets::shape(
-                dc,
-                bounds,
-                theme.card,
-                if focused || pressed {
-                    theme.accent
-                } else {
-                    theme.edge
-                },
-                widgets::scale(window, 5),
+            widgets::key_field(
+                item.hwndItem,
+                item.hDC,
+                item.rcItem,
+                widgets::Theme::from_state(state),
             );
-            let value = text(window, id);
-            let label = if value.is_empty() {
-                "Chọn phím…"
-            } else {
-                &value
-            };
-            SelectObject(dc, state.font);
-            SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(
-                dc,
-                if value.is_empty() {
-                    widgets::rgb(115, 122, 134)
-                } else {
-                    theme.text
-                },
-            );
-            bounds.left += widgets::scale(window, 8);
-            bounds.right -= widgets::scale(window, 8);
-            DrawTextW(
-                dc,
-                wide(label).as_ptr(),
-                -1,
-                &mut bounds,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            RestoreDC(dc, saved);
         }
         return true;
     }
@@ -970,6 +938,9 @@ fn draw(state: &State, window: HWND, item: &DRAWITEMSTRUCT) -> bool {
 }
 
 unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
+    if ui::route_minimize_to_tray(window, msg, w) {
+        return 1;
+    }
     if msg == WM_MEASUREITEM && l != 0 {
         return unsafe { super::tray::measure(&mut *(l as *mut _)) } as isize;
     }
@@ -1020,9 +991,26 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                     unsafe {
                         GetClientRect(window, &mut bounds);
                     }
+                    if super::STORE_BUILD {
+                        if let Some(command) = widgets::windows_caption_hit(
+                            bounds.right,
+                            y,
+                            x,
+                            widgets::scale(window, 24),
+                        ) {
+                            match command {
+                                0 => ui::close_tools(state),
+                                1 => ui::hide(state),
+                                _ => (),
+                            }
+                            return 1;
+                        }
+                    }
                     let offset = bounds.right - x;
                     if offset >= 35 * scale / 100 && offset <= 47 * scale / 100 {
                         ui::close_tools(state);
+                    } else if offset >= 20 * scale / 100 && offset <= 32 * scale / 100 {
+                        ui::hide(state);
                     } else {
                         let mut pos = POINT::default();
                         unsafe {
@@ -1039,7 +1027,7 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             }
             WM_COMMAND if root => match id {
                 1 | 2 => ui::close_tools(state),
-                NAV..=8203 => select(state, (id - NAV) as usize),
+                NAV..=8204 => select(state, (id - NAV) as usize),
                 _ => ui::command(state, w, l),
             },
             WM_COMMAND => match page {
@@ -1047,6 +1035,20 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 Some(1) => app_command(state, id),
                 Some(2) => theme_command(state, id, event),
                 Some(3) => backup_command(state, id),
+                Some(4) if id == 8706 && event == BN_CLICKED => {
+                    if !state.smoke {
+                        unsafe {
+                            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                                window,
+                                wide("open").as_ptr(),
+                                wide("https://github.com/junlangzi/jkeyboard").as_ptr(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                SW_SHOWNORMAL,
+                            );
+                        }
+                    }
+                }
                 _ => (),
             },
             WM_NOTIFY if l != 0 => {
@@ -1097,7 +1099,7 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
 
 pub fn validate(state: &mut State) -> bool {
     let window = state.tool_window;
-    let [keys, apps, theme, backup] = state.advanced.pages;
+    let [keys, apps, theme, backup, about] = state.advanced.pages;
     if window.is_null()
         || [keys, apps, theme, backup]
             .iter()
@@ -1106,6 +1108,11 @@ pub fn validate(state: &mut State) -> bool {
         return false;
     }
     if text(window, NAV) != "Tùy chỉnh phím" || text(theme, 8430) != "GIAO DIỆN CHƯƠNG TRÌNH"
+    {
+        return false;
+    }
+    if text(about, 8702) != "Tác giả: Junlangzi"
+        || text(about, 8705) != "https://github.com/junlangzi/jkeyboard"
     {
         return false;
     }
@@ -1188,7 +1195,7 @@ pub fn validate(state: &mut State) -> bool {
     unsafe {
         GetWindowRect(window, &mut baseline);
     }
-    for i in 0..4 {
+    for i in 0..5 {
         select(state, i);
         let mut next = RECT::default();
         unsafe {
