@@ -1,5 +1,87 @@
 include!("key_names.rs");
 
+/// Stable virtual action IDs, persisted as names in custom-key rules.
+pub const SETTING_ACTIONS: &[(u16, &str, &str, &str)] = &[
+    (
+        0x110,
+        "ToggleModernOrthography",
+        "vUseModernOrthography",
+        "Đặt dấu oà, uý",
+    ),
+    (
+        0x111,
+        "ToggleBrowserFix",
+        "vFixRecommendBrowser",
+        "Sửa lỗi gợi ý (trình duyệt, Excel)",
+    ),
+    (
+        0x112,
+        "ToggleSentenceCaps",
+        "vUpperCaseFirstChar",
+        "Viết hoa chữ cái đầu câu",
+    ),
+    (
+        0x113,
+        "ToggleSmartSwitch",
+        "vUseSmartSwitchKey",
+        "Loại trừ ứng dụng thông minh",
+    ),
+    (
+        0x114,
+        "ToggleRememberEncoding",
+        "vRememberCode",
+        "Tự ghi nhớ bảng mã theo ứng dụng",
+    ),
+    (
+        0x115,
+        "ToggleOtherLanguages",
+        "vOtherLanguage",
+        "Cho phép gõ trong các ngôn ngữ khác",
+    ),
+    (
+        0x116,
+        "ToggleSpelling",
+        "vCheckSpelling",
+        "Kiểm tra chính tả",
+    ),
+    (
+        0x117,
+        "ToggleRestoreSpelling",
+        "vRestoreIfWrongSpelling",
+        "Tự khôi phục phím với từ sai",
+    ),
+    (
+        0x118,
+        "ToggleInitialZWJF",
+        "vAllowConsonantZFWJ",
+        "Cho phép z w j f làm phụ âm đầu",
+    ),
+    (
+        0x119,
+        "ToggleCtrlSpelling",
+        "vTempOffSpelling",
+        "Tạm tắt chính tả bằng phím Ctrl",
+    ),
+    (
+        0x11a,
+        "ToggleAltPause",
+        "vTempOffOpenKey",
+        "Tạm tắt Jkeyboard bằng phím Alt",
+    ),
+    (
+        0x11b,
+        "TogglePasswordCompatibility",
+        "vPasswordCompatibility",
+        "Tương thích với Password",
+    ),
+    (
+        0x11c,
+        "ToggleClipboard",
+        "UseClipboard",
+        "Dùng clipboard để gửi phím",
+    ),
+];
+
 const MODIFIERS: [(&str, u16); 4] = [
     ("Ctrl", 0xa2),
     ("Alt", 0xa4),
@@ -23,6 +105,7 @@ pub struct Chord {
 pub enum Action {
     BrightnessDown,
     BrightnessUp,
+    ToggleSetting(u16),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,7 +164,7 @@ impl Chord {
             chord.keys.push(key);
         }
         if chord.keys.is_empty()
-            || (chord.keys.iter().any(|key| matches!(key.vk, 0x100 | 0x101))
+            || (chord.keys.iter().any(|key| key.vk >= 0x100)
                 && (chord.keys.len() != 1 || chord.modifiers != 0))
         {
             return None;
@@ -116,8 +199,20 @@ impl Chord {
         match self.keys.as_slice() {
             [Key { vk: 0x100, .. }] => Some(Action::BrightnessDown),
             [Key { vk: 0x101, .. }] => Some(Action::BrightnessUp),
+            [Key { vk, .. }] if SETTING_ACTIONS.iter().any(|item| item.0 == *vk) => {
+                Some(Action::ToggleSetting(*vk))
+            }
             _ => None,
         }
+    }
+
+    pub fn display_label(&self) -> String {
+        if let Some(Action::ToggleSetting(vk)) = self.action() {
+            if let Some(item) = SETTING_ACTIONS.iter().find(|item| item.0 == vk) {
+                return format!("Bật/tắt: {}", item.3);
+            }
+        }
+        self.label()
     }
 
     pub fn events(&self) -> Option<Vec<KeyEvent>> {
@@ -220,6 +315,23 @@ pub fn parse_rules(input: &str) -> Vec<Rule> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setting_actions_round_trip_and_cannot_be_physical_source_chords() {
+        for &(vk, name, _, label) in SETTING_ACTIONS {
+            let chord = Chord::parse(name).unwrap();
+            assert_eq!(chord.action(), Some(Action::ToggleSetting(vk)));
+            assert_eq!(Chord::parse(&chord.label()), Some(chord.clone()));
+            assert!(chord.display_label().contains(label));
+            assert!(chord.events().is_none());
+            assert!(Chord::parse(&format!("Ctrl+{name}")).is_none());
+            assert!(Chord::parse(&format!("{name}+A")).is_none());
+            assert!(parse_rules(&format!("{name}=F5\tall")).is_empty());
+            let rule = parse_rules(&format!("Alt+F8={name}\tall"));
+            assert_eq!(rule.len(), 1);
+            assert_eq!(rule[0].target, chord);
+        }
+    }
 
     #[test]
     fn multi_key_chords_keep_press_and_release_order() {
