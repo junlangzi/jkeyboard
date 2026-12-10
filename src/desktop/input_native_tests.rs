@@ -111,7 +111,7 @@ fn native_hook_sends_replacement_to_another_process() {
     let executable = std::env::current_exe().unwrap();
     let result = std::panic::catch_unwind(native_scenario);
     let report = match &result {
-        Ok(()) => "PASS: real WH_KEYBOARD_LL and SendInput delivered F5, PageDown and A; source keys consumed.".to_owned(),
+        Ok(()) => "PASS: real WH_KEYBOARD_LL and SendInput delivered F5, PageDown and A; Ctrl+Alt+V toggled clipboard on/off through the real hook and dispatcher; source keys consumed.".to_owned(),
         Err(error) => format!("FAIL: {}", error.downcast_ref::<String>().map(String::as_str).or_else(|| error.downcast_ref::<&str>().copied()).unwrap_or("native test panic")),
     };
     let _ = std::fs::write(executable.with_extension("report.txt"), report);
@@ -174,8 +174,34 @@ fn native_scenario() {
         unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(ptr::null()) },
         true,
     );
-    state.config.rules =
-        jkeyboard::shortcuts::parse_rules("Alt+5=F5\tall\nCtrl+PageUp=PageDown\tall\nF8=A\tall\n");
+    let controller = unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            super::super::wide("STATIC").as_ptr(),
+            super::super::wide("Jkeyboard action test controller").as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            200,
+            120,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            state.instance,
+            ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            super::super::wndproc as *const () as isize,
+        );
+        hwnd
+    };
+    state.main = controller;
+    state.config.put_number(0, "vSendKeyStepByStep", 1);
+    state.config.rules = jkeyboard::shortcuts::parse_rules(
+        "Alt+5=F5\tall\nCtrl+PageUp=PageDown\tall\nF8=A\tall\nCtrl+Alt+V=ToggleClipboard\tall\n",
+    );
     state.config.key_rules_on = true;
     state.config.put_number(0, "vPasswordCompatibility", 0);
     state.config.profiles.clear();
@@ -199,7 +225,28 @@ fn native_scenario() {
     input(VK_F8, 0);
     input(VK_F8, KEYEVENTF_KEYUP);
     pump(200);
+    for expected in [true, false] {
+        input(VK_LCONTROL, 0);
+        input(VK_LMENU, 0);
+        input(0x56, 0);
+        input(0x56, KEYEVENTF_KEYUP);
+        input(VK_LMENU, KEYEVENTF_KEYUP);
+        input(VK_LCONTROL, KEYEVENTF_KEYUP);
+        pump(100);
+        APP_STATE.with(|slot| {
+            assert_eq!(
+                slot.borrow().as_ref().unwrap().config.flag("UseClipboard"),
+                expected,
+                "Real Ctrl+Alt+V did not toggle clipboard"
+            )
+        });
+    }
     let count = |vk| unsafe { SendMessageW(probe, WM_APP + 100, vk, 0) };
+    assert_eq!(
+        count(0x56),
+        0,
+        "Ctrl+Alt+V leaked into the receiver instead of toggling"
+    );
     let received = [
         count(VK_F5 as usize),
         count(VK_NEXT as usize),
