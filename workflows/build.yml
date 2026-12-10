@@ -1,0 +1,101 @@
+name: Build Jkeyboard EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows x64 desktop
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      LLVM_MINGW_VERSION: '20261117'
+      LLVM_MINGW_SHA256: '4d002e330a0f703625aa5ccbc37e96f8f824413e163bfc7336774aabd2c3a412'
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - name: Install Rust GNU toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component rustfmt
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
+          rustc +stable-x86_64-pc-windows-gnu --version
+          cargo +stable-x86_64-pc-windows-gnu --version
+
+      - name: Download and verify LLVM-MinGW
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolchainName = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-x86_64"
+          $archive = Join-Path $env:RUNNER_TEMP "$toolchainName.zip"
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$toolchainName.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($actual -ne $env:LLVM_MINGW_SHA256) { throw 'LLVM-MinGW SHA256 mismatch.' }
+          $toolsDirectory = Join-Path $env:RUNNER_TEMP 'jkeyboard-tools'
+          Expand-Archive -LiteralPath $archive -DestinationPath $toolsDirectory -Force
+          $bin = Join-Path $toolsDirectory "$toolchainName/bin"
+          foreach ($tool in 'x86_64-w64-mingw32-clang.exe', 'x86_64-w64-mingw32-windres.exe') {
+            if (!(Test-Path -LiteralPath (Join-Path $bin $tool))) { throw "Missing tool: $tool" }
+          }
+          "LLVM_MINGW_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run tests and build desktop EXE
+        # Native keyboard input and GUI smoke tests need an interactive desktop.
+        # Unit tests and both resource/layout checks still run on the runner.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./build.ps1 -LlvmBin $env:LLVM_MINGW_BIN -VerifyResources -SkipUiSmoke
+
+      - name: Prepare download
+        id: package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (& python -c "import pathlib,tomllib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))['package']['version'])").Trim()
+          if ($LASTEXITCODE -ne 0 -or !$version) { throw 'Cannot read package version.' }
+          $binary = Join-Path $PWD 'target/x86_64-pc-windows-gnu/release/Jkeyboard.exe'
+          if (!(Test-Path -LiteralPath $binary)) { throw 'Compiled EXE is missing.' }
+          $destination = Join-Path $PWD 'dist/ci'
+          New-Item -ItemType Directory -Path $destination -Force | Out-Null
+          Copy-Item -LiteralPath $binary -Destination (Join-Path $destination 'Jkeyboard.exe') -Force
+          Copy-Item -LiteralPath './LICENSE' -Destination $destination -Force
+          $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Jkeyboard.exe" | Set-Content -LiteralPath (Join-Path $destination 'SHA256SUMS.txt') -Encoding ascii
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "### Jkeyboard $version - Windows x64 desktop" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          'Download the artifact below, extract it, and run Jkeyboard.exe.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Jkeyboard-${{ steps.package.outputs.version }}-windows-x64
+          path: |
+            dist/ci/Jkeyboard.exe
+            dist/ci/LICENSE
+            dist/ci/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
