@@ -219,6 +219,7 @@ fn brightness(action: Action) -> bool {
                     let step = match action {
                         Action::BrightnessDown => -10,
                         Action::BrightnessUp => 10,
+                        Action::ToggleSetting(_) => continue,
                     };
                     if adjust_external(monitor, step) {
                         continue;
@@ -263,7 +264,11 @@ pub(super) struct Injector;
 impl remap::Output for Injector {
     fn send(&mut self, target: &Chord) -> bool {
         if let Some(action) = target.action() {
-            return record_remap(brightness(action), 0);
+            let ok = match action {
+                Action::ToggleSetting(vk) => super::setting_actions::post(vk),
+                _ => brightness(action),
+            };
+            return record_remap(ok, 0);
         }
         let Some(target) = target.events() else {
             return false;
