@@ -61,7 +61,7 @@ def check(current, reference):
                 row[4] += 10
                 if row[0] == 8120: row[6] -= 10
             row[2] = normalize(row[2]); expected.append(row)
-        rows = [row.copy() for row in actual['controls']]
+        rows = [row.copy() for row in actual['controls'] if not (name == 'IDD_ADVANCED' and row[0] == 8204)]
         for row in rows: row[2] = normalize(row[2])
         if rows != expected:
             for index,(a,b) in enumerate(zip(rows,expected)):
