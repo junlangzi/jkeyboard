@@ -1,9 +1,12 @@
 [package]
 name = "jkeyboard"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 license = "GPL-3.0-or-later"
 default-run = "Jkeyboard"
+
+[features]
+store = ["windows/ApplicationModel", "windows/Storage", "windows/Storage_Search", "windows/Foundation", "windows/std", "windows/Win32_System_WinRT"]
 
 [[bin]]
 name = "jkeyboard-kiem-thu"
@@ -22,7 +25,7 @@ path = "src/app.rs"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_System_LibraryLoader", "Win32_Security_Authorization",
-    "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_Storage_Packaging_Appx",
     "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
     "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_SystemServices",
     "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_System_Com", "Win32_Storage_FileSystem", "Win32_Security", "Win32_UI_Input_Ime", "Win32_Graphics_Dwm", "Win32_Media_Audio", "Win32_Devices_Display",
