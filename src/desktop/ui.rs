@@ -35,6 +35,7 @@ pub enum Page {
     Convert,
     System,
     Appearance,
+    About,
 }
 const PAGES: &[(Page, &str)] = &[
     (Page::Input, "Bộ gõ"),
@@ -44,6 +45,7 @@ const PAGES: &[(Page, &str)] = &[
     (Page::Convert, "Chuyển mã"),
     (Page::System, "Hệ thống"),
     (Page::Appearance, "Giao diện"),
+    (Page::About, "Giới thiệu"),
 ];
 pub const INPUTS: &[&str] = &["Telex", "VNI", "Simple Telex 1", "Simple Telex 2"];
 pub const CODES: &[&str] = &[
@@ -376,6 +378,19 @@ pub fn layout(state: &mut State) {
     }
 
     match state.page {
+        Page::About => {
+            label(state, "Jkeyboard", 24, 30, 500, 36, -1);
+            label(state, "Tác giả: Junlangzi", 24, 80, 500, 28, -1);
+            label(
+                state,
+                "https://github.com/junlangzi/jkeyboard",
+                24,
+                122,
+                620,
+                32,
+                -1,
+            );
+        }
         Page::Input => {
             label(state, "CHẾ ĐỘ GÕ", 24, 69, 400, 22, -1);
             label(state, "Ngôn ngữ", 24, 104, 96, 21, -1);
@@ -994,14 +1009,7 @@ fn choose_paths(
 }
 
 pub fn error(state: &State, text: &str) {
-    unsafe {
-        MessageBoxW(
-            state.ui_window(),
-            wide(text).as_ptr(),
-            wide("Jkeyboard").as_ptr(),
-            MB_OK | MB_ICONWARNING,
-        );
-    }
+    super::notice::post(state, text);
 }
 
 fn apply(state: &mut State) -> Result<(), String> {
@@ -1066,6 +1074,17 @@ pub(super) enum StartupStatus {
 }
 
 pub(super) fn startup_status(admin: bool) -> StartupStatus {
+    #[cfg(feature = "store")]
+    {
+        let _ = admin;
+        return match super::store::startup_enabled() {
+            Ok(true) => StartupStatus::Registered,
+            Ok(false) => StartupStatus::Missing,
+            Err(_) => StartupStatus::Unavailable,
+        };
+    }
+
+    #[cfg(not(feature = "store"))]
     match super::startup::registered(admin) {
         Ok(true) => StartupStatus::Registered,
         Ok(false) => StartupStatus::Missing,
@@ -1095,6 +1114,9 @@ pub fn elevated() -> bool {
 }
 
 pub(super) fn launch_elevated(owner: HWND, tray: bool) -> bool {
+    if super::STORE_BUILD {
+        return false;
+    }
     let Ok(path) = std::env::current_exe() else {
         return false;
     };
@@ -1137,6 +1159,23 @@ pub fn elevate(state: &mut State) -> bool {
 }
 
 pub(super) fn change_startup_options(state: &mut State, enabled: bool, admin: bool) -> bool {
+    if super::STORE_BUILD {
+        if admin {
+            return false;
+        }
+        if !state.smoke {
+            if let Err(problem) = config::startup(enabled, false) {
+                error(state, &problem.to_string());
+                return false;
+            }
+        }
+        state.config.put_number(0, "vRunAsAdmin", 0);
+        state
+            .config
+            .put_number(0, "vRunWithWindows", u32::from(enabled));
+        state.queue_save();
+        return true;
+    }
     let old_enabled = state.config.flag("vRunWithWindows");
     let old_admin = state.config.flag("vRunAsAdmin");
     state
@@ -1222,7 +1261,7 @@ pub fn show_tools(state: &mut State, page: Page) {
         let title = match page {
             Page::Macros => "Thiết lập gõ tắt - Jkeyboard",
             Page::Convert => "Công cụ chuyển mã - Jkeyboard",
-            _ => "Jkeyboard v0.3.4 - Cài đặt nâng cao",
+            _ => "Jkeyboard v0.3.5 - Cài đặt nâng cao",
         };
         let window = unsafe {
             CreateWindowExW(
@@ -1286,6 +1325,9 @@ pub fn close_tools(state: &mut State) {
 }
 
 unsafe extern "system" fn tool_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if route_minimize_to_tray(window, message, w) {
+        return 0;
+    }
     if message == WM_MEASUREITEM && l != 0 && unsafe { super::tray::measure(&mut *(l as *mut _)) } {
         return 1;
     }
@@ -1332,29 +1374,85 @@ pub fn hide(state: &State) {
     }
 }
 
-pub(super) fn set_visibility(window: HWND, visible: bool, tray: bool, animate: bool) {
-    // The animation synchronously requests WM_DRAWITEM from the settings panel.
-    // Run it after the initiating command has released the application state.
+pub(super) fn route_minimize_to_tray(window: HWND, message: u32, w: WPARAM) -> bool {
+    if message != WM_SYSCOMMAND || w & 0xfff0 != SC_MINIMIZE as usize {
+        return false;
+    }
+    unsafe {
+        let mut root = GetAncestor(window, GA_ROOT);
+        loop {
+            let owner = GetWindow(root, GW_OWNER);
+            if owner.is_null() {
+                break;
+            }
+            root = owner;
+        }
+        PostMessageW(root, super::APP_VISIBILITY, 0, 0);
+    }
+    true
+}
+
+pub(super) fn set_visibility(main: HWND, tool: HWND, visible: bool, animate: bool) {
+    // This runs after the initiating command released the application-state borrow.
     unsafe {
         if visible {
-            if animate && IsWindowVisible(window) == 0 {
-                AnimateWindow(window, 105, AW_BLEND | AW_ACTIVATE);
+            let style = GetWindowLongW(main, GWL_EXSTYLE) as u32;
+            SetWindowLongW(
+                main,
+                GWL_EXSTYLE,
+                ((style & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW) as i32,
+            );
+            SetWindowPos(
+                main,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            if animate && IsWindowVisible(main) == 0 {
+                AnimateWindow(main, 105, AW_BLEND | AW_ACTIVATE);
             }
-            ShowWindow(window, SW_RESTORE);
+            ShowWindow(main, SW_RESTORE);
             RedrawWindow(
-                window,
+                main,
                 std::ptr::null(),
                 null_mut(),
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
             );
-            SetForegroundWindow(window);
-        } else if tray {
-            if animate && IsWindowVisible(window) != 0 && IsIconic(window) == 0 {
-                AnimateWindow(window, 105, AW_BLEND | AW_HIDE);
-            }
-            ShowWindow(window, SW_HIDE);
+            let foreground = if !tool.is_null() && IsWindow(tool) != 0 {
+                ShowWindow(tool, SW_RESTORE);
+                tool
+            } else {
+                main
+            };
+            SetForegroundWindow(foreground);
         } else {
-            ShowWindow(window, SW_MINIMIZE);
+            if !tool.is_null() && IsWindow(tool) != 0 {
+                ShowWindow(tool, SW_HIDE);
+            }
+            if animate && IsWindowVisible(main) != 0 && IsIconic(main) == 0 {
+                AnimateWindow(main, 105, AW_BLEND | AW_HIDE);
+            }
+            ShowWindow(main, SW_HIDE);
+            // Also exclude the hidden owner from Explorer's taskbar enumeration.
+            // Never substitute SW_MINIMIZE while waiting for the tray to become ready.
+            let style = GetWindowLongW(main, GWL_EXSTYLE) as u32;
+            SetWindowLongW(
+                main,
+                GWL_EXSTYLE,
+                ((style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW) as i32,
+            );
+            SetWindowPos(
+                main,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 }
@@ -2067,11 +2165,95 @@ pub fn smoke(state: &mut State) {
     {
         status = 24;
     }
+    if picker::choose(state, "ToggleSpelling", true).as_deref() != Some("ToggleSpelling") {
+        status = 23;
+    }
     if picker::choose(state, "Ctrl+A+C", false).as_deref() != Some("Ctrl+A+C") {
         status = 23;
+    }
+    if !super::toast::validate(state) {
+        status = 28;
     }
     unsafe {
         DestroyWindow(state.ui_window());
         PostQuitMessage(status);
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    #[test]
+    fn hiding_removes_owner_and_owned_settings_without_minimizing_to_taskbar() {
+        unsafe {
+            let main = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("Jkeyboard visibility test").as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                -32000,
+                -32000,
+                24,
+                24,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!main.is_null());
+            let tool = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("Jkeyboard owned settings test").as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                -32000,
+                -32000,
+                24,
+                24,
+                main,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!tool.is_null());
+            set_visibility(main, tool, true, false);
+            assert_ne!(IsWindowVisible(main), 0);
+            assert_ne!(IsWindowVisible(tool), 0);
+            set_visibility(main, tool, false, false);
+            assert_eq!(IsWindowVisible(main), 0);
+            assert_eq!(IsWindowVisible(tool), 0);
+            assert_eq!(IsIconic(main), 0);
+            assert_eq!(IsIconic(tool), 0);
+            let style = GetWindowLongW(main, GWL_EXSTYLE) as u32;
+            assert_ne!(style & WS_EX_TOOLWINDOW, 0);
+            assert_eq!(style & WS_EX_APPWINDOW, 0);
+            // A late tray-registration success must not be needed to hide windows.
+            set_visibility(main, tool, true, false);
+            assert_ne!(IsWindowVisible(main), 0);
+            assert_ne!(IsWindowVisible(tool), 0);
+            assert_eq!(
+                GetWindowLongW(main, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW,
+                0
+            );
+            assert!(route_minimize_to_tray(
+                tool,
+                WM_SYSCOMMAND,
+                SC_MINIMIZE as usize
+            ));
+            let mut msg = MSG::default();
+            assert_ne!(
+                PeekMessageW(
+                    &mut msg,
+                    main,
+                    super::super::APP_VISIBILITY,
+                    super::super::APP_VISIBILITY,
+                    PM_REMOVE
+                ),
+                0
+            );
+            assert_eq!(msg.wParam, 0);
+            DestroyWindow(tool);
+            DestroyWindow(main);
+        }
     }
 }
