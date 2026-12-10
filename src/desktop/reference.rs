@@ -306,7 +306,7 @@ pub fn layout(state: &mut State) -> bool {
             GWL_STYLE,
             (WS_POPUP | WS_CLIPCHILDREN | WS_SYSMENU | WS_MINIMIZEBOX) as isize,
         );
-        SetWindowTextW(state.main, wide("Jkeyboard v0.3.4").as_ptr());
+        SetWindowTextW(state.main, wide("Jkeyboard v0.3.5").as_ptr());
     }
     apply_template_geometry(panel, state.font, state.reference_heading);
     // Semibold labels need more room than the original regular-font layout.
@@ -371,6 +371,7 @@ pub fn layout(state: &mut State) -> bool {
         let cols: &[&[i32]] = match page {
             0 => &[&INPUT[0], &INPUT[1]],
             1 => &[&MACRO[0], &MACRO[1]],
+            2 if super::STORE_BUILD => &[&[1053, 1014, 1024, 1015], &[1052, 1016, 8414, 1023]],
             _ => &[&SYSTEM[0], &SYSTEM[1]],
         };
         for (col, col_controls) in cols.iter().enumerate() {
@@ -510,6 +511,13 @@ pub fn sync(state: &State) {
         if window.is_null() {
             continue;
         }
+        if super::STORE_BUILD && i == 2 {
+            unsafe {
+                for id in [1048, 1050] {
+                    ShowWindow(GetDlgItem(window, id), SW_HIDE);
+                }
+            }
+        }
         for &(id, name, default) in fields(i) {
             let value = state.config.number(0, name, u32::from(default)) != 0;
             set_checked(
@@ -644,6 +652,9 @@ fn command(state: &mut State, window: HWND, w: WPARAM) {
     let Some(&(_, name, default)) = fields(page).iter().find(|item| item.0 == id) else {
         return;
     };
+    if super::STORE_BUILD && matches!(name, "vRunAsAdmin" | "vCreateDesktopShortcut") {
+        return;
+    }
     let checked = unsafe { SendDlgItemMessageW(window, id, BM_GETCHECK, 0, 0) } == 1;
     if matches!(name, "vRunWithWindows" | "vRunAsAdmin") {
         let enabled = if name == "vRunWithWindows" {
@@ -775,6 +786,17 @@ unsafe extern "system" fn dialog(window: HWND, message: u32, w: WPARAM, l: LPARA
                 unsafe {
                     GetClientRect(window, &mut bounds);
                 }
+                if super::STORE_BUILD {
+                    if let Some(command) = widgets::windows_caption_hit(bounds.right, y, x, chrome)
+                    {
+                        if command != 2 {
+                            unsafe {
+                                PostMessageW(root, WM_CLOSE, 0, 0);
+                            }
+                        }
+                        return;
+                    }
+                }
                 let from_right = bounds.right - x;
                 if dot(from_right, 35) || dot(from_right, 20) {
                     unsafe {
@@ -843,17 +865,21 @@ pub(super) fn paint_chrome(window: HWND, dc: HDC, advanced: bool, theme: widgets
     }
     let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
     let point = |n: i32| (n * dpi * 135 + 4800) / 9600;
-    for (index, color) in [0x00585fff, 0x002ebdff, 0x0040c828].into_iter().enumerate() {
-        let x = bounds.right - point(47 - index as i32 * 15);
-        let y = point(8);
-        unsafe {
-            let paint = CreateSolidBrush(color);
-            let old = SelectObject(dc, paint);
-            let pen = SelectObject(dc, GetStockObject(NULL_PEN));
-            Ellipse(dc, x, y, x + point(9), y + point(9));
-            SelectObject(dc, pen);
-            SelectObject(dc, old);
-            DeleteObject(paint);
+    if super::STORE_BUILD {
+        widgets::windows_caption(dc, bounds.right, point(24), theme, false);
+    } else {
+        for (index, color) in [0x00585fff, 0x002ebdff, 0x0040c828].into_iter().enumerate() {
+            let x = bounds.right - point(47 - index as i32 * 15);
+            let y = point(8);
+            unsafe {
+                let paint = CreateSolidBrush(color);
+                let old = SelectObject(dc, paint);
+                let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                Ellipse(dc, x, y, x + point(9), y + point(9));
+                SelectObject(dc, pen);
+                SelectObject(dc, old);
+                DeleteObject(paint);
+            }
         }
     }
     if advanced {
@@ -876,9 +902,9 @@ pub(super) fn paint_chrome(window: HWND, dc: HDC, advanced: bool, theme: widgets
             bottom: point(24),
         },
         if advanced {
-            "Jkeyboard v0.3.4 - Cài đặt nâng cao"
+            "Jkeyboard v0.3.5 - Cài đặt nâng cao"
         } else {
-            "Jkeyboard v0.3.4"
+            "Jkeyboard v0.3.5"
         },
         theme.text,
         DT_CENTER | DT_VCENTER,
@@ -1282,4 +1308,8 @@ pub fn validate(state: &mut State) -> bool {
     }
     tab(state, old);
     true
+}
+
+pub(super) fn capture_tab(state: &mut State, index: usize) {
+    tab(state, index);
 }
