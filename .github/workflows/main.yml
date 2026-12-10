@@ -7,9 +7,11 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main, master]
+  release:
+    types: [published]
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -77,15 +79,31 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = (& python -c "import pathlib,tomllib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))['package']['version'])").Trim()
           if ($LASTEXITCODE -ne 0 -or !$version) { throw 'Cannot read package version.' }
+
+          # Kiểm tra tag git khớp với version trong Cargo.toml (nếu đang chạy trên tag v*)
+          if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') {
+            $tagVersion = $Matches[1]
+            if ($tagVersion -ne $version) {
+              throw "Tag version (v$tagVersion) does not match Cargo.toml version ($version)."
+            }
+          }
+
           $binary = Join-Path $PWD 'target/x86_64-pc-windows-gnu/release/Jkeyboard.exe'
           if (!(Test-Path -LiteralPath $binary)) { throw 'Compiled EXE is missing.' }
+
           $destination = Join-Path $PWD 'dist/ci'
           New-Item -ItemType Directory -Path $destination -Force | Out-Null
+
+          $releaseExeName = "Jkeyboard-$version-windows-x64.exe"
           Copy-Item -LiteralPath $binary -Destination (Join-Path $destination 'Jkeyboard.exe') -Force
+          Copy-Item -LiteralPath $binary -Destination (Join-Path $destination $releaseExeName) -Force
           Copy-Item -LiteralPath './LICENSE' -Destination $destination -Force
+
           $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  Jkeyboard.exe" | Set-Content -LiteralPath (Join-Path $destination 'SHA256SUMS.txt') -Encoding ascii
+          "$hash  $releaseExeName" | Set-Content -LiteralPath (Join-Path $destination 'SHA256SUMS.txt') -Encoding ascii
+
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "release_exe=$releaseExeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "### Jkeyboard $version - Windows x64 desktop" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           'Download the artifact below, extract it, and run Jkeyboard.exe.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
@@ -99,3 +117,15 @@ jobs:
             dist/ci/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.package.outputs.version }}
+          name: Jkeyboard v${{ steps.package.outputs.version }}
+          generate_release_notes: true
+          files: |
+            dist/ci/${{ steps.package.outputs.release_exe }}
+            dist/ci/SHA256SUMS.txt
+            dist/ci/LICENSE
