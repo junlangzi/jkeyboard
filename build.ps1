@@ -3,7 +3,8 @@ param(
     [string] $LlvmBin = $env:LLVM_MINGW_BIN,
     [switch] $VerifyResources,
     [switch] $VerifyInput,
-    [switch] $Store
+    [switch] $Store,
+    [switch] $SkipUiSmoke
 )
 $ErrorActionPreference = 'Stop'
 function Invoke-Checked {
@@ -64,12 +65,16 @@ try {
         '--bin', 'Jkeyboard', '--', '-C', "linker=$desktopLinker", '-L', "native=$gnuRuntime", '-C', 'link-self-contained=yes')
     $release = Join-Path $target 'x86_64-pc-windows-gnu/release'
     $executable = Join-Path $release 'Jkeyboard.exe'
-    $desktop = Start-Process -FilePath $executable -ArgumentList '--self-test' -PassThru -WindowStyle Hidden
-    if (-not $desktop.WaitForExit(15000)) {
-        Stop-Process -Id $desktop.Id -ErrorAction SilentlyContinue
-        throw 'Jkeyboard UI self-test timed out.'
+    if (!$SkipUiSmoke) {
+        $desktop = Start-Process -FilePath $executable -ArgumentList '--self-test' -PassThru -WindowStyle Hidden
+        if (-not $desktop.WaitForExit(15000)) {
+            Stop-Process -Id $desktop.Id -ErrorAction SilentlyContinue
+            throw 'Jkeyboard UI self-test timed out.'
+        }
+        if ($desktop.ExitCode -ne 0) { throw "Jkeyboard UI self-test failed ($($desktop.ExitCode))." }
+    } else {
+        Write-Host 'Skipping GUI smoke test for CI. Rust tests and requested resource checks still run.'
     }
-    if ($desktop.ExitCode -ne 0) { throw "Jkeyboard UI self-test failed ($($desktop.ExitCode))." }
     if ($VerifyResources) {
         Invoke-Checked python @('tools/check_main_resources.py', $executable)
         Invoke-Checked python @('tools/check_reference_layout.py', $executable)
