@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10" xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap uap10 uap5 rescap">
+  <Identity Name="@NAME@" Publisher="@PUBLISHER@" Version="@VERSION@" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Jkeyboard</DisplayName><PublisherDisplayName>junlangzi</PublisherDisplayName>
+    <Description>Bộ gõ tiếng Việt Jkeyboard</Description><Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Resources><Resource Language="vi-VN"/><Resource Language="en-US"/></Resources>
+  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="@MIN_VERSION@" MaxVersionTested="10.0.26100.0"/></Dependencies>
+  <Applications><Application Id="Jkeyboard" Executable="Jkeyboard.exe" EntryPoint="Windows.FullTrustApplication" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
+    <uap:VisualElements DisplayName="Jkeyboard" Description="Bộ gõ tiếng Việt Jkeyboard" BackgroundColor="transparent" Square44x44Logo="Assets\Square44x44Logo.png" Square150x150Logo="Assets\Square150x150Logo.png"/>
+    <Extensions><uap5:Extension Category="windows.startupTask" Executable="Jkeyboard.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--tray --startup-delay"><uap5:StartupTask TaskId="JkeyboardStartup" Enabled="false" DisplayName="Jkeyboard"/></uap5:Extension></Extensions>
+  </Application></Applications>
+  <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>
+</Package>
