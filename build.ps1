@@ -2,11 +2,17 @@
 param(
     [string] $LlvmBin = $env:LLVM_MINGW_BIN,
     [switch] $VerifyResources,
-    [switch] $VerifyInput
+    [switch] $VerifyInput,
+    [switch] $Store
 )
 $ErrorActionPreference = 'Stop'
 function Invoke-Checked {
     param([string] $Program, [string[]] $Arguments)
+    if ($Store -and $Program -eq 'cargo') {
+        $separator = [Array]::IndexOf($Arguments, '--')
+        if ($separator -ge 0) { $Arguments = @($Arguments[0..($separator-1)]) + @('--features','store') + @($Arguments[$separator..($Arguments.Length-1)]) }
+        else { $Arguments = @($Arguments) + @('--features','store') }
+    }
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE" }
 }
@@ -37,6 +43,10 @@ $oldRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $env:CARGO_ENCODED_RUSTFLAGS = @('-C', "linker=$desktopLinker", '-L', "native=$gnuRuntime", '-C', 'link-self-contained=yes') -join [char]31
 $env:JKEYBOARD_WINDRES = Join-Path $LlvmBin 'x86_64-w64-mingw32-windres.exe'
 $env:Path = "$LlvmBin;$env:Path"
+$previousTarget = $env:CARGO_TARGET_DIR
+if ($Store) { $env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot 'target/store' }
+$outputDirectory = if ($Store) { Join-Path $PSScriptRoot 'dist/store' } else { $PSScriptRoot }
+New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 Push-Location $PSScriptRoot
 try {
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot 'target' }
@@ -66,12 +76,14 @@ try {
     }
     $manifestText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Cargo.toml') -Raw
     $appVersion = [regex]::Match($manifestText, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
-    $versioned = Join-Path $PSScriptRoot "Jkeyboard-$appVersion.exe"
+    $versioned = Join-Path $outputDirectory "Jkeyboard-$appVersion.exe"
     Copy-Item -LiteralPath $executable -Destination $versioned
-    try { Copy-Item -LiteralPath $executable -Destination (Join-Path $PSScriptRoot 'Jkeyboard.exe') }
+    try { Copy-Item -LiteralPath $executable -Destination (Join-Path $outputDirectory 'Jkeyboard.exe') }
     catch { Write-Warning "Jkeyboard.exe is running; the new build is $versioned" }
-    Copy-Item -LiteralPath (Join-Path $release 'jkeyboard-kiem-thu.exe') -Destination (Join-Path $PSScriptRoot 'Jkeyboard-kiem-thu.exe')
+    if (!$Store) { Copy-Item -LiteralPath (Join-Path $release 'jkeyboard-kiem-thu.exe') -Destination (Join-Path $outputDirectory 'Jkeyboard-kiem-thu.exe') }
+    [ordered]@{ Flavor = $(if ($Store) { 'Store' } else { 'Desktop' }); Version = $appVersion; SHA256 = (Get-FileHash -LiteralPath $versioned).Hash } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $outputDirectory 'Jkeyboard.exe.build.json') -Encoding utf8
 } finally {
+    $env:CARGO_TARGET_DIR = $previousTarget
     $env:CARGO_ENCODED_RUSTFLAGS = $oldRustFlags
     Pop-Location
 }
