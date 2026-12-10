@@ -6,11 +6,19 @@ mod canvas;
 mod config;
 mod context;
 mod input;
+#[cfg_attr(feature = "store", allow(dead_code))]
+mod msix;
+mod notice;
 mod picker;
 mod reference;
 mod remap_hook;
+mod setting_actions;
 mod shadow;
+#[cfg_attr(feature = "store", allow(dead_code))]
 mod startup;
+mod store;
+pub const STORE_BUILD: bool = cfg!(feature = "store");
+mod toast;
 mod tray;
 mod ui;
 mod utility;
@@ -23,6 +31,7 @@ use std::{
     cell::RefCell,
     mem::{size_of, zeroed},
     ptr::null_mut,
+    sync::OnceLock,
     time::Instant,
 };
 use windows_sys::Win32::{
@@ -38,6 +47,8 @@ const APP_SMOKE: u32 = WM_APP + 4;
 const APP_SOUND: u32 = WM_APP + 5;
 const APP_VISIBILITY: u32 = WM_APP + 6;
 const TRAY_ID: u32 = 10;
+const TRAY_RETRY_TIMER: usize = 3;
+const TRAY_RETRY_MS: u32 = 1000;
 const HOTKEY_ID: i32 = 20;
 const CONVERT_HOTKEY_ID: i32 = 29;
 
@@ -89,6 +100,11 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
 }
 
+fn taskbar_created_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) })
+}
+
 impl State {
     fn ui_font(&self) -> windows_sys::Win32::Graphics::Gdi::HFONT {
         if self.tool_window.is_null() || self.tool_font.is_null() {
@@ -106,7 +122,7 @@ impl State {
     }
 
     fn new(instance: HINSTANCE, smoke: bool) -> Self {
-        let id = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+        let id = taskbar_created_message();
         let icon = unsafe { LoadIconW(instance, 1_usize as *const u16) };
         let icon = if icon.is_null() {
             unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
@@ -160,6 +176,7 @@ impl State {
     }
 
     fn hooks(&mut self) {
+        setting_actions::bind(self.main);
         remap_hook::stop();
         unsafe {
             if !self.keyboard.is_null() {
@@ -279,13 +296,33 @@ impl State {
         for (cell, value) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
             *cell = value;
         }
-        let success = unsafe { Shell_NotifyIconW(command, &data) } != 0;
-        if command == NIM_ADD {
-            self.tray_added = success;
+        if command == NIM_DELETE {
+            unsafe {
+                KillTimer(self.main, TRAY_RETRY_TIMER);
+                Shell_NotifyIconW(command, &data);
+            }
+            self.tray_added = false;
+            return;
+        }
+        // ADD can fail if an icon already exists (e.g. a DPI taskbar notification);
+        // MODIFY can fail when Explorer has just restarted. Try the other operation.
+        let success = register_tray_icon(command, |operation| unsafe {
+            Shell_NotifyIconW(operation, &data) != 0
+        });
+        self.tray_added = success;
+        unsafe {
+            if success {
+                KillTimer(self.main, TRAY_RETRY_TIMER);
+                // Registration recovery never changes the user's current window
+                // visibility (they may have reopened settings while Explorer loaded).
+            } else {
+                SetTimer(self.main, TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
+            }
         }
     }
 
     fn close(&mut self) {
+        setting_actions::bind(null_mut());
         remap_hook::stop();
         if !self.smoke {
             context::stop();
@@ -311,25 +348,79 @@ impl State {
     }
 }
 
+fn register_tray_icon(
+    command: NOTIFY_ICON_MESSAGE,
+    mut notify: impl FnMut(NOTIFY_ICON_MESSAGE) -> bool,
+) -> bool {
+    if notify(command) {
+        return true;
+    }
+    let fallback = if command == NIM_ADD {
+        NIM_MODIFY
+    } else {
+        NIM_ADD
+    };
+    notify(fallback)
+}
+
 unsafe extern "system" fn wndproc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if message != 0 && message == taskbar_created_message() {
+        // Arm recovery even if a modal callback currently borrows APP_STATE.
+        // A missed immediate refresh must not lose the shell-restart notification.
+        unsafe {
+            SetTimer(window, TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
+        }
+        APP_STATE.with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                if let Some(state) = slot.as_mut() {
+                    state.tray_added = false;
+                    state.tray(NIM_ADD);
+                }
+            }
+        });
+        return 0;
+    }
     match message {
+        setting_actions::MESSAGE => {
+            setting_actions::dispatch(window);
+            return 0;
+        }
+        WM_TIMER if w == setting_actions::RETRY_TIMER => {
+            setting_actions::dispatch(window);
+            return 0;
+        }
+        notice::MESSAGE => {
+            unsafe {
+                notice::display(l);
+            }
+            return 0;
+        }
         visual_test::MESSAGE => {
             visual_test::step(w);
             return 0;
         }
         APP_VISIBILITY => {
             let view = APP_STATE.with(|slot| {
-                let slot = slot.try_borrow().ok()?;
-                slot.as_ref().map(|state| {
-                    (
-                        state.ui_window(),
-                        state.tray_added,
-                        state.config.ui_flag("UIAnimation", true),
-                    )
-                })
+                let mut slot = slot.try_borrow_mut().ok()?;
+                let state = slot.as_mut()?;
+                if w == 0 && !state.tray_added {
+                    state.tray(NIM_ADD);
+                }
+                Some((
+                    state.main,
+                    state.tool_window,
+                    state.config.ui_flag("UIAnimation", true),
+                ))
             });
-            if let Some((view, tray, animate)) = view {
-                ui::set_visibility(view, w != 0, tray, animate);
+            if let Some((main, tool, animate)) = view {
+                // Hide the owner AND owned settings windows outside the RefCell borrow.
+                ui::set_visibility(main, tool, w != 0, animate);
+            }
+            return 0;
+        }
+        WM_SYSCOMMAND if w & 0xfff0 == SC_MINIMIZE as usize => {
+            unsafe {
+                PostMessageW(window, APP_VISIBILITY, 0, 0);
             }
             return 0;
         }
@@ -337,6 +428,18 @@ unsafe extern "system" fn wndproc(window: HWND, message: u32, w: WPARAM, l: LPAR
             APP_STATE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.main = window;
+                    // Explorer is not elevated; allow its registered shell-restart
+                    // notification even when Jkeyboard runs as administrator.
+                    if state.taskbar_created != 0 {
+                        unsafe {
+                            ChangeWindowMessageFilterEx(
+                                window,
+                                state.taskbar_created,
+                                MSGFLT_ALLOW,
+                                null_mut(),
+                            );
+                        }
+                    }
                     state.dpi = unsafe { GetDpiForWindow(window) }.max(96);
                     if !reference::layout(state) {
                         ui::layout(state);
@@ -347,7 +450,10 @@ unsafe extern "system" fn wndproc(window: HWND, message: u32, w: WPARAM, l: LPAR
             return 0;
         }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            unsafe {
+                KillTimer(window, TRAY_RETRY_TIMER);
+                PostQuitMessage(0);
+            };
             return 0;
         }
         WM_CLOSE => {
@@ -402,16 +508,7 @@ unsafe extern "system" fn wndproc(window: HWND, message: u32, w: WPARAM, l: LPAR
         }
         WM_COMMAND | WM_HSCROLL | WM_EXITSIZEMOVE | APP_SOUND | WM_TIMER | WM_HOTKEY | APP_TRAY
         | APP_TOGGLE | APP_SAVE | APP_SMOKE | WM_DPICHANGED => (),
-        _ => {
-            let taskbar = APP_STATE.with(|slot| {
-                slot.try_borrow()
-                    .ok()
-                    .and_then(|s| s.as_ref().map(|state| state.taskbar_created))
-            });
-            if taskbar != Some(message) {
-                return unsafe { DefWindowProcW(window, message, w, l) };
-            }
-        }
+        _ => return unsafe { DefWindowProcW(window, message, w, l) },
     }
     let result = APP_STATE.with(|slot| {
         let Ok(mut slot) = slot.try_borrow_mut() else {
@@ -432,6 +529,7 @@ unsafe extern "system" fn wndproc(window: HWND, message: u32, w: WPARAM, l: LPAR
                 }
             }
             WM_TIMER if w == 2 => advanced::sync_diagnostics(state),
+            WM_TIMER if w == TRAY_RETRY_TIMER => state.tray(NIM_ADD),
             WM_HOTKEY if w == HOTKEY_ID as usize => state.toggle(),
             WM_HOTKEY if w == CONVERT_HOTKEY_ID as usize => utility::convert_clipboard(state),
             APP_TOGGLE => state.toggle(),
@@ -466,7 +564,6 @@ unsafe extern "system" fn wndproc(window: HWND, message: u32, w: WPARAM, l: LPAR
                 }
                 appearance::refresh(state);
             }
-            _ if message == state.taskbar_created => state.tray(NIM_ADD),
             _ => return None,
         }
         Some(0)
@@ -483,6 +580,36 @@ fn previous_version(title: &str) -> bool {
 
 #[cfg(test)]
 mod version_tests {
+    use super::*;
+    #[test]
+    fn tray_registration_recovers_when_explorer_is_late_or_icon_already_exists() {
+        let mut replies = [false, false, false, false, true].into_iter();
+        let mut operations = Vec::new();
+        let mut notify = |operation| {
+            operations.push(operation);
+            replies.next().unwrap()
+        };
+        assert!(!register_tray_icon(NIM_ADD, &mut notify));
+        assert!(!register_tray_icon(NIM_ADD, &mut notify));
+        assert!(register_tray_icon(NIM_ADD, &mut notify));
+        assert_eq!(
+            operations,
+            [NIM_ADD, NIM_MODIFY, NIM_ADD, NIM_MODIFY, NIM_ADD]
+        );
+
+        let mut operations = Vec::new();
+        assert!(register_tray_icon(NIM_ADD, |op| {
+            operations.push(op);
+            op == NIM_MODIFY
+        }));
+        assert_eq!(operations, [NIM_ADD, NIM_MODIFY]);
+        let mut operations = Vec::new();
+        assert!(register_tray_icon(NIM_MODIFY, |op| {
+            operations.push(op);
+            op == NIM_ADD
+        }));
+        assert_eq!(operations, [NIM_MODIFY, NIM_ADD]);
+    }
     #[test]
     fn a_new_launch_does_not_reuse_an_older_version() {
         assert!(super::previous_version("Jkeyboard v0.3.0"));
@@ -491,7 +618,7 @@ mod version_tests {
             "Jkeyboard v",
             env!("CARGO_PKG_VERSION")
         )));
-        assert!(super::previous_version("Jkeyboard v0.3.40"));
+        assert!(super::previous_version("Jkeyboard v0.3.50"));
         assert!(!super::previous_version("Other application"));
     }
 }
@@ -506,6 +633,9 @@ pub fn run() {
     let smoke = args.iter().any(|arg| arg == "--self-test");
     let tray = args.iter().any(|arg| arg == "--tray");
     let mut wait = args.iter().any(|arg| arg == "--wait-for-previous");
+    if !smoke && args.iter().any(|arg| arg == "--startup-delay") && !startup::delay_autostart() {
+        return;
+    }
     if !smoke && input::restricted_process() {
         unsafe {
             MessageBoxW(null_mut(),
@@ -514,7 +644,7 @@ pub fn run() {
         }
         return;
     }
-    if !smoke {
+    if !smoke && !STORE_BUILD {
         let preferences = Config::load();
         if preferences.flag("vRunAsAdmin") && !ui::elevated() {
             // Honor the saved mode before creating the singleton or installing hooks.
@@ -538,12 +668,20 @@ pub fn run() {
     let class = wide(if smoke {
         "Jkeyboard.Smoke"
     } else {
-        "Jkeyboard.Main"
+        if STORE_BUILD {
+            "Jkeyboard.Store.Main"
+        } else {
+            "Jkeyboard.Main"
+        }
     });
     let name = wide(if smoke {
         r"Local\Jkeyboard.Smoke"
     } else {
-        r"Local\Jkeyboard.Desktop"
+        if STORE_BUILD {
+            r"Local\Jkeyboard.Store"
+        } else {
+            r"Local\Jkeyboard.Desktop"
+        }
     });
     let mut mutex = null_mut();
     let mut already_running = false;
@@ -584,7 +722,7 @@ pub fn run() {
     }
     if already_running {
         let running = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
-        if !running.is_null() {
+        if !running.is_null() && !tray {
             unsafe {
                 ShowWindow(running, SW_RESTORE);
                 SetForegroundWindow(running);
@@ -658,9 +796,10 @@ pub fn run() {
         } else {
             context::start(state.config.flag("vPasswordCompatibility"));
             state.hotkey();
-            if !tray && state.config.flag("vShowOnStartUp") || !state.tray_added || state.keyboard.is_null() {
-                unsafe { ShowWindow(win,SW_SHOWNORMAL); }
-            }
+            let show_settings = (!tray && state.config.flag("vShowOnStartUp")) || state.keyboard.is_null();
+            // An unavailable notification area is temporary, not a reason to show
+            // or minimize the settings at logon. The retry timer restores the icon.
+            unsafe { PostMessageW(win, APP_VISIBILITY, usize::from(show_settings), 0); }
             if state.keyboard.is_null() {
                 ui::error(state,"Không cài được hook bàn phím. Kiểm tra quyền hoặc dùng Khởi tạo lại trong mục Hệ thống.");
             }
