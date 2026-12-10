@@ -122,22 +122,37 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Self {
-        let directory = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|path| path.parent().map(Path::to_path_buf))
-            })
-            .unwrap_or_else(|| PathBuf::from("."));
-        let location = directory.join("Jkeyboard").join("config.jlzcfg");
-        let entries = if location.exists() {
-            read_config(&location).unwrap_or_default()
-        } else {
-            // Read the previous Rust release only when the new profile does not exist.
-            read_config(&directory.join("Junkeyboard").join("config.jlzcfg")).unwrap_or_default()
-        };
-        Self::new(location, entries)
+        #[cfg(feature = "store")]
+        {
+            let location = super::store::config_directory().join("config.jlzcfg");
+            let entries = read_config(&location).unwrap_or_default();
+            let mut config = Self::new(location, entries);
+            config.put_number(0, "vRunAsAdmin", 0);
+            if let Ok(enabled) = super::store::startup_enabled() {
+                config.put_number(0, "vRunWithWindows", u32::from(enabled));
+            }
+            return config;
+        }
+        #[cfg(not(feature = "store"))]
+        {
+            let directory = std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|path| path.parent().map(Path::to_path_buf))
+                })
+                .unwrap_or_else(|| PathBuf::from("."));
+            let location = directory.join("Jkeyboard").join("config.jlzcfg");
+            let entries = if location.exists() {
+                read_config(&location).unwrap_or_default()
+            } else {
+                // Read the previous Rust release only when the new profile does not exist.
+                read_config(&directory.join("Junkeyboard").join("config.jlzcfg"))
+                    .unwrap_or_default()
+            };
+            Self::new(location, entries)
+        }
     }
 
     fn new(location: PathBuf, entries: Vec<Entry>) -> Self {
@@ -229,6 +244,9 @@ impl Config {
     }
 
     pub fn flag(&self, name: &str) -> bool {
+        if super::STORE_BUILD && name == "vRunAsAdmin" {
+            return false;
+        }
         if name == "UseClipboard" {
             return self.number(0, "vSendKeyStepByStep", 1) == 0;
         }
@@ -398,9 +416,16 @@ pub fn parse_profiles(text: &str) -> Option<BTreeMap<String, Profile>> {
 }
 
 pub fn startup(set: bool, admin: bool) -> io::Result<()> {
+    #[cfg(feature = "store")]
+    {
+        let _ = admin;
+        return super::store::startup(set);
+    }
+    #[cfg(not(feature = "store"))]
     super::startup::configure(set, admin)
 }
 
+#[cfg_attr(feature = "store", allow(dead_code))]
 pub(super) fn startup_registry(set: bool) -> io::Result<()> {
     use windows_sys::Win32::System::Registry::*;
     let mut key = std::ptr::null_mut();
@@ -418,14 +443,13 @@ pub(super) fn startup_registry(set: bool) -> io::Result<()> {
         let executable = std::env::current_exe();
         match executable {
             Ok(path) => {
-                let quote = u16::from(b'"');
-                let command: Vec<_> = [quote]
-                    .into_iter()
-                    .chain(path.as_os_str().encode_wide())
-                    .chain([quote])
-                    .chain(" --tray".encode_utf16())
-                    .chain([0])
-                    .collect();
+                let launch =
+                    super::msix::startup_command(&path, super::startup::USER_STARTUP_ARGUMENTS);
+                let command: Vec<u16> =
+                    format!("\"{}\" {}", launch.executable.display(), launch.arguments)
+                        .encode_utf16()
+                        .chain([0])
+                        .collect();
                 unsafe {
                     RegSetValueExW(
                         key,
@@ -465,6 +489,12 @@ pub fn legacy_entries() -> io::Result<Vec<Entry>> {
 }
 
 pub fn desktop_shortcut(enabled: bool) -> io::Result<()> {
+    if super::STORE_BUILD {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Bản Store dùng lối tắt trong Start Menu do Windows quản lý.",
+        ));
+    }
     use windows::core::Interface;
     use windows::{
         core::PCWSTR,
@@ -506,7 +536,15 @@ pub fn desktop_shortcut(enabled: bool) -> io::Result<()> {
         return Ok(());
     }
     let link: Vec<_> = file.as_os_str().encode_wide().chain([0]).collect();
-    let target: Vec<_> = executable.as_os_str().encode_wide().chain([0]).collect();
+    let launch = super::msix::shortcut_command(&executable);
+    let target: Vec<_> = launch
+        .executable
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let arguments = wide(&launch.arguments);
+    let icon: Vec<_> = executable.as_os_str().encode_wide().chain([0]).collect();
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
@@ -514,7 +552,10 @@ pub fn desktop_shortcut(enabled: bool) -> io::Result<()> {
         let saved = (|| {
             let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             shortcut.SetPath(PCWSTR(target.as_ptr()))?;
-            shortcut.SetIconLocation(PCWSTR(target.as_ptr()), 0)?;
+            if !launch.arguments.is_empty() {
+                shortcut.SetArguments(PCWSTR(arguments.as_ptr()))?;
+            }
+            shortcut.SetIconLocation(PCWSTR(icon.as_ptr()), 0)?;
             let persist: IPersistFile = shortcut.cast()?;
             persist.Save(PCWSTR(link.as_ptr()), true)
         })();
